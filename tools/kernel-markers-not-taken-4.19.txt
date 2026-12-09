@@ -1,0 +1,42 @@
+# Commits in the history of gta4xl-4.19 whose backport markers ("commit X upstream", "Upstream
+# commit X") do not stand for code in the tree: the CIP merge 3177d6395549 kept this tree's
+# version of their files (see its message). tools/kernel_cve_check.py ignores the markers and
+# subjects of these commits (MARKERS_NOT_TAKEN); it ignores reverted commits by itself.
+# One commit id per line, anything after it is the reason.
+#
+# fs/f2fs: this f2fs is ~12000 lines ahead of 4.19; CIP's 22 fixes were written for the old code.
+5f77f83223af f2fs, CIP: f2fs: fix to do sanity check on sbi->total_valid_block_count
+0d9abf06a43b f2fs, CIP: f2fs: use d_inode(dentry) cleanup dentry->d_inode
+a78302a9274c f2fs, CIP: f2fs: fix to correct check conditions in f2fs_cross_rename
+5d7906dc373c f2fs, CIP: f2fs: prevent kernel warning due to negative i_nlink from corrupted image
+e408ed9f36b0 f2fs, CIP: f2fs: fix to avoid UAF in f2fs_sync_inode_meta()
+8d6d68ddee44 f2fs, CIP: f2fs: fix to avoid out-of-boundary access in devs.path
+f3e38c536b2a f2fs, CIP: f2fs: fix to avoid out-of-boundary access in dnode page
+ca3d63252472 f2fs, CIP: f2fs: fix to avoid panic in f2fs_evict_inode
+4eaf4a49971f f2fs, CIP: f2fs: fix to do sanity check on ino and xnid
+0c03ded7d180 f2fs, CIP: f2fs: invalidate dentry cache on failed whiteout creation
+802ce569b7bd f2fs, CIP: f2fs: fix to avoid updating zero-sized extent in extent cache
+cc444d94cb21 f2fs, CIP: f2fs: fix return value of f2fs_recover_fsync_data()
+22e640543ff7 f2fs, CIP: f2fs: fix to detect recoverable inode during dryrun of find_fsync_dnodes()
+d6d8cd14b84c f2fs, CIP: f2fs: fix to avoid UAF in f2fs_write_end_io()
+ae59d713843f f2fs, CIP: f2fs: fix out-of-bounds access in sysfs attribute read/write
+89f8c906c804 f2fs, CIP: f2fs: fix UAF caused by decrementing sbi->nr_pages[] in f2fs_write_end_io()
+a93796c8a9c6 f2fs, CIP: f2fs: fix incorrect file address mapping when inline inode is unwritten
+9f7bc2faac19 f2fs, CIP: f2fs: validate ACL entry sizes in f2fs_acl_from_disk()
+75b7b736d4b5 f2fs, CIP: f2fs: fix listxattr handling of corrupted xattr entries
+7f73ec5d8f02 f2fs, CIP: f2fs: validate orphan inode entry count
+5c369fa5d815 f2fs, CIP: f2fs: reject overlapping move range after len expansion
+e43331524931 f2fs, CIP: f2fs: validate inline dentry name lengths before conversion
+# USB gadget and host: the vendor's code differs.
+c0651b1727ae u_ether: the vendor's tx_complete() needs dev->port_usb until usb_ep_disable() returns; the race is closed in another way by 4758eea6bc11 (CVE-2026-31728 is in the triage file as backported)
+36bcbfdd883f dwc3: the vendor's dwc3_gadget_run_stop() handles the halt timeout itself; the PHY hold of that fix is in the vendor's two run/stop functions since 267b3d2dda25
+19be6f0eed70 dwc3: lands in a function the vendor has commented out
+9138ab8ece68 xhci-hub: the run_graceperiod block is removed in this tree
+1516582b407a f_ncm: not built, does not compile in this tree
+19f699b0ccd0 f_ncm: not built, does not compile in this tree
+758e52b6d939 f_ncm: not built, does not compile in this tree
+1120bf4bf56a f_ncm: not built, does not compile in this tree
+# Exynos drivers of the same file names as mainline's, but the vendor's own code.
+ba11458bac7a exynos-iommu: the vendor's driver
+1641452e7006 exynos-pmu: the vendor's driver
+7a9c800ab2f4 schedutil: Android's schedutil has no single rate limit field

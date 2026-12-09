@@ -25,3 +25,9 @@ CONFIG_NF_CONNTRACK_NETBIOS_NS  connection tracking helper; netd attaches only t
 CONFIG_NF_CONNTRACK_SANE        connection tracking helper; netd attaches only the FTP and the PPTP helper (TetherController::setForwardRules)
 CONFIG_NF_CONNTRACK_TFTP        connection tracking helper; netd attaches only the FTP and the PPTP helper (TetherController::setForwardRules)
 CONFIG_NF_CT_PROTO_DCCP         CVE-2023-53333 (dccp_packet() reads past its stack buffer for a packet from the network); no DCCP in this kernel, the generic tracker handles such packets
+#
+# Asked of arm64 kernels by the conditional part of the matrix. vintf never gets that far here
+# (it stops at the first group that fails, the one above); tools/tablet-test.sh evaluates that
+# part itself with tools/tablet-test/kernel_cond_reqs.py:
+CONFIG_SHADOW_CALL_STACK        Samsung's camera libraries run in kernel mode and use x18, the register that holds the shadow stack pointer
+CONFIG_CFI_CLANG                builds (ThinLTO) after one fix, but no vendor driver has run under CFI yet and every call into the camera libraries needs __nocfi

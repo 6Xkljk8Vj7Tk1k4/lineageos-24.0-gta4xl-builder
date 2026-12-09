@@ -99,9 +99,21 @@ pack|flash)
         --algorithm NONE --salt "$(sha256sum "$IMG" | cut -d' ' -f1)" \
         --prop com.android.build.boot.os_version:"$(grep -oE 'os_version 0x[0-9a-f]+|--os_version [0-9.]+' <<<"$ARGS" | awk '{print $2}' | cut -d. -f1)" \
         --prop com.android.build.boot.fingerprint:"$(cat "$OUT/build_fingerprint-lineage_gta4xl.txt")"
-    VB=""
-    for p in boot-new; do VB="$VB --include_descriptors_from_image $WORK/$p.img"; done
-    for p in system vendor product system_ext odm dtbo; do VB="$VB --include_descriptors_from_image $OUT/$p.img"; done
+    # vbmeta: the property descriptors come in the order in which the images are named. build/make
+    # names them boot system vendor product system_ext odm dtbo, the OTA's releasetools (whose
+    # vbmeta is on the tablet after an update) in sorted order. Follow the reference vbmeta
+    # ($OUT/vbmeta.img: a build's out/, or the tablet's copy from tools/kernel-flash-snapshot.sh),
+    # so that the result differs from it in the boot descriptor only.
+    ORDER=$($AVB info_image --image "$OUT/vbmeta.img" |
+        sed -n 's/^ *Prop: com\.android\.build\.\([a-z_]*\)\.[a-z_]* -> .*/\1/p' | awk '!s[$0]++')
+    VB="" SEEN=" "
+    for p in $ORDER boot system vendor product system_ext odm dtbo; do
+        case "$SEEN" in *" $p "*) continue ;; esac
+        SEEN="$SEEN$p "
+        if [ "$p" = boot ]; then f="$WORK/boot-new.img"; else f="$OUT/$p.img"; fi
+        [ -s "$f" ] || { echo "!!! the reference vbmeta names $p, and $f is missing"; exit 1; }
+        VB="$VB --include_descriptors_from_image $f"
+    done
     RB=$($AVB info_image --image "$OUT/vbmeta.img" | awk '/Rollback Index:/{print $3; exit}')
     $AVB make_vbmeta_image $VB --algorithm NONE --padding_size 4096 --rollback_index "$RB" --output "$WORK/vbmeta-new.img"
     echo ">>> $(strings -n 20 "$IMG" | grep -m1 -oE 'Linux version [^ ]+') -> $WORK/boot-new.img + vbmeta-new.img"

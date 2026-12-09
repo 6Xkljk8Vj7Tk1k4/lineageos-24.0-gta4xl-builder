@@ -7,10 +7,20 @@ keeps CVEs whose files are on the network surface and compiled in OBJDIR (a kbui
 introducing commit was backported into our tree), and whose fix is not referenced by a backport
 marker in HEAD. For network/adjacent vectors (AV:N/AV:A) and CVEs the CNA has not scored yet it
 dry-runs the oldest stable backport with `git apply --check` (patches cached in REPORT_DIR).
-Two surfaces: "net" (packets from the network or the local link) and "sandbox" (what a compromised
+Four surfaces: "net" (packets from the network or the local link), "sandbox" (what a compromised
 browser renderer can reach from its seccomp + isolated_app sandbox: futex, memory syscalls, AF_UNIX
-with fd passing, epoll/eventfd/pipe, signals/timers, binder, ashmem/memfd). For "sandbox" the
-apply check runs for CNA vectors with high confidentiality/integrity impact or no score yet.
+with fd passing, epoll/eventfd/pipe, signals/timers, binder, ashmem/memfd), "app" (what an
+ordinary untrusted app reaches besides: files on /data (f2fs, fscrypt) and /sdcard (FUSE), the
+VFS calls on them, dma-buf/ION, SysV IPC, /proc, inotify, SELinux) and "media" (what a removable
+medium or a USB device on the OTG port brings: exFAT/FAT/sdfat images, USB core and class
+drivers, HID/input, USB audio and network). For all but "net" the apply check runs for CNA
+vectors with high confidentiality/integrity impact or no score yet.
+Subsystems that came into this tree as code drops newer than the base release (IMPORTED: exFAT,
+EROFS, KFENCE, incfs, the BPF ring buffer and iterators, and f2fs, FUSE, fscrypt and dma-buf,
+which Android carries far ahead of 4.19) are taken as present whatever release introduced the
+bug: the release filter would drop all their CVEs. Whether the fix is in the code then shows in
+the apply check (a fix that still applies is missing) and in the dossiers
+(tools/kernel_cve_dossier.py also tries the reverse apply).
 TRIAGE (tsv: cve, verdict, note) holds earlier decisions; only CVEs not in it are listed on stdout.
 
 KERNEL_BASE in the environment sets the base release of the tree (4.19 for the fork's current
@@ -20,6 +30,9 @@ backported, not-built and not-present describe that tree's code and configuratio
 reported as "recheck" until a later file decides them for this tree. The other verdicts
 (reachability, privilege, impact) carry over.
 OBJDIR must not hold objects of an earlier configuration: they count as compiled.
+A backport marker counts only when its commit's code is in the tree: reverted commits are left
+out, and so are those listed in the file MARKERS_NOT_TAKEN names (environment; one commit id per
+line), for merges that kept this tree's version of a file.
 """
 import csv, glob, json, os, re, subprocess, sys, time
 
@@ -40,7 +53,21 @@ SURFACES = {
                 'kernel/signal.c', 'kernel/time/', 'kernel/fork.c', 'kernel/exit.c', 'kernel/pid.c',
                 'kernel/sys.c', 'kernel/sched/core.c', 'drivers/android/', 'include/uapi/linux/android/',
                 'drivers/staging/android/ashmem', 'lib/iov_iter.c', 'include/linux/uio.h'),
+    'app': ('fs/f2fs/', 'include/linux/f2fs_fs.h', 'fs/fuse/', 'fs/crypto/', 'include/linux/fscrypt',
+            'drivers/dma-buf/', 'include/linux/dma-buf', 'drivers/staging/android/ion/',
+            'fs/namei.c', 'fs/open.c', 'fs/dcache.c', 'fs/inode.c', 'fs/ioctl.c', 'fs/xattr.c',
+            'fs/stat.c', 'fs/attr.c', 'fs/readdir.c', 'fs/sync.c', 'fs/aio.c', 'fs/buffer.c',
+            'fs/mpage.c', 'fs/iomap.c', 'fs/direct-io.c', 'fs/namespace.c', 'fs/notify/',
+            'fs/proc/', 'ipc/', 'security/selinux/', 'mm/filemap.c'),
+    'media': ('fs/exfat/', 'fs/fat/', 'fs/sdfat/', 'drivers/usb/core/', 'drivers/usb/storage/',
+              'drivers/usb/class/', 'drivers/usb/host/', 'sound/usb/', 'drivers/hid/', 'drivers/input/',
+              'drivers/media/usb/', 'drivers/net/usb/', 'drivers/usb/serial/', 'drivers/usb/misc/',
+              'drivers/scsi/sd.c', 'block/partitions/'),
 }
+# Code drops newer than the base release: present whatever release introduced the bug.
+IMPORTED = ('fs/exfat/', 'fs/erofs/', 'mm/kfence/', 'fs/incfs/', 'kernel/bpf/ringbuf.c',
+            'kernel/bpf/bpf_iter.c', 'kernel/bpf/task_iter.c', 'kernel/bpf/map_iter.c',
+            'fs/f2fs/', 'fs/fuse/', 'fs/crypto/', 'drivers/dma-buf/')
 PREFIXES = tuple(p for v in SURFACES.values() for p in v)
 BACKPORT_RE = re.compile(r'(?:commit ([0-9a-f]{12,40}) upstream|[Uu]pstream commit ([0-9a-f]{12,40})|'
                          r'cherry picked from commit ([0-9a-f]{12,40}))')
@@ -51,16 +78,43 @@ def ver(s):
 def norm(subj):
     return re.sub(r'^((UPSTREAM|BACKPORT|FROMGIT|FROMLIST|ANDROID|CHROMIUM)[:,] *)+', '', subj.strip()).lower()
 
-# backport markers and subjects in our history (committed after v4.14)
-log = subprocess.run(['git', '-C', kdir, 'log', '--since=' + BASE_SINCE, '--format=%s%x01%b%x02'],
+# backport markers and subjects in our history (committed after the base release), without
+# the commits whose code is not in the tree: reverted ones (unless the revert was reverted in
+# turn) and those listed in MARKERS_NOT_TAKEN (a merge that kept this tree's version of a file)
+log = subprocess.run(['git', '-C', kdir, 'log', '--since=' + BASE_SINCE, '--format=%H%x03%s%x01%b%x02'],
                      capture_output=True, text=True, errors='replace').stdout
-up_refs, subjects = set(), set()
+recs = []
 for rec in log.split('\x02'):
     if '\x01' in rec:
-        subj, body = rec.split('\x01', 1)
-        subjects.add(norm(subj))
-        for g in BACKPORT_RE.findall(body):
-            up_refs.add(next(x for x in g if x)[:12])
+        head, body = rec.split('\x01', 1)
+        h, subj = head.strip().split('\x03', 1)
+        recs.append((h, subj, body))
+reverted_by = {}
+for h, subj, body in recs:
+    for t in re.findall(r'This reverts commit ([0-9a-f]{40})', body):
+        reverted_by.setdefault(t, []).append(h)
+
+def dead(h, seen=()):
+    return any(r not in seen and not dead(r, seen + (h,)) for r in reverted_by.get(h, ()))
+
+not_taken = set()
+nt_file = os.environ.get('MARKERS_NOT_TAKEN', '')
+if nt_file and os.path.exists(nt_file):
+    for line in open(nt_file):
+        m = re.match(r'([0-9a-f]{7,40})\b', line)
+        if m:
+            not_taken.add(subprocess.run(['git', '-C', kdir, 'rev-parse', m.group(1) + '^{commit}'],
+                                         capture_output=True, text=True).stdout.strip())
+up_refs, subjects, skipped = set(), set(), 0
+for h, subj, body in recs:
+    if h in not_taken or dead(h):
+        skipped += 1
+        continue
+    subjects.add(norm(subj))
+    for g in BACKPORT_RE.findall(body):
+        up_refs.add(next(x for x in g if x)[:12])
+print('history: %d commits, %d not counted (reverted or not taken)' % (len(recs), skipped),
+      file=sys.stderr)
 
 # headers used by the build: map each dependency path to the longest suffix that exists in the tree
 used_headers, seen_dep = set(), {}
@@ -117,7 +171,8 @@ for jf in sorted(glob.glob(os.path.join(vulns, 'cve/published/*/CVE-*.json'))):
     stats['surface'] += 1
     iv = ver(intro) if intro else None
     bp_intro = any(c in up_refs for c in intro_commits if not c.startswith('1da177e4c3f4'))
-    if not (iv is None or iv <= (BASE[0], BASE[1], 999) or bp_intro):
+    imported = any(f.startswith(IMPORTED) for f in surf)
+    if not (iv is None or iv <= (BASE[0], BASE[1], 999) or bp_intro or imported):
         continue
     stats['in_414'] += 1
     comp = [f for f in surf if compiled(f)]
@@ -140,8 +195,9 @@ for jf in sorted(glob.glob(os.path.join(vulns, 'cve/published/*/CVE-*.json'))):
         if m:
             av = 'AV:%s/C:%s/I:%s/A:%s' % (m.group(1), m2.group(1) if m2 else '?', m.group(2), m.group(3))
     apply_res, src = '', ''
+    local = any(k in surface for k in ('sandbox', 'app', 'media'))
     if av == '-' or ('net' in surface and av.startswith(('AV:N', 'AV:A'))) or \
-            ('sandbox' in surface and av.startswith('AV:L') and ('C:H' in av or 'I:H' in av)):
+            (local and av.startswith(('AV:L', 'AV:P')) and ('C:H' in av or 'I:H' in av)):
         fixes = []
         if os.path.exists(base + '.dyad'):
             for line in open(base + '.dyad'):
@@ -172,7 +228,7 @@ with open(os.path.join(rdir, 'report.tsv'), 'w') as o:
     w.writeheader()
     w.writerows(rows)
 
-print(('CVE records %(cves)d | network surface %(surface)d | present in ' + '%d.%d' % BASE + ' %(in_414)d | '
+print(('CVE records %(cves)d | on a surface %(surface)d | present in ' + '%d.%d' % BASE + ' %(in_414)d | '
        'compiled %(compiled)d | fixed in our tree %(fixed)d | open %(open)d') % stats)
 new = [r for r in rows if r['verdict'] == 'NEW']
 shown = [r for r in new if r['apply']]      # the ones that got an apply check are the relevant ones

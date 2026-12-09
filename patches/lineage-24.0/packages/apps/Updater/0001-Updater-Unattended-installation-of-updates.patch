@@ -1,6 +1,6 @@
-From 1ff10844f72b8b89a22cc76b0a2b0803fbb5e134 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: LineageOS builder <builder@localhost>
-Date: Fri, 13 Nov 2026 18:19:46 +0100
+Date: Tue, 8 Dec 2026 16:50:38 +0100
 Subject: [PATCH] Updater: Unattended installation of updates
 
 Off unless the system property lineage.updater.auto_install is true, and
@@ -8,28 +8,47 @@ only on non-A/B devices (recovery install path); with the property unset
 nothing new is scheduled and the app behaves as before.
 
 When enabled:
-- BOOT_COMPLETED schedules a one-shot check; a check that found no
-  validated network is retried instead of dropped.
+- After each boot one check runs. With periodic checks on, it is the
+  periodic check itself, enqueued again with UPDATE and moved to now,
+  so that a boot check and the periodic check never run at once, and a
+  periodic job that WorkManager dropped is scheduled again; if the
+  periodic check is running already, that run is the boot check. With
+  periodic checks off, it is a one-shot check (enqueued with REPLACE). A
+  check that found no validated network is retried (exponential backoff
+  from 30 s) instead of dropped.
 - The candidate is only ever the newest update from the server that is
   newer than the running build and of the same SDK level; if it was
   tried automatically before, there is no candidate (no fallback to an
   older build).
 - After a successful check the candidate is downloaded by UpdaterService
-  on an unmetered network, after a free-space check. Download errors
-  are resumed after 30 min, 1, 2, 4 and 8 h, then not before the next
-  check.
+  on an unmetered network, a minute after the check, after a free-space
+  check. Download errors are resumed after 30 min, 1, 2, 4 and 8 h, then
+  not before the next check.
 - A verified package is installed by two jobs: device idle + charging,
   and device idle inside the night window 00:00-05:00. Right before
   installing, the package's own signed metadata must show a newer
   build, the same SDK level and a non-A/B package (the index JSON is
   unsigned); the screen must be off, the battery level OK and the space
-  for the uncrypt copy free.
+  for the uncrypt copy free. A job that has to wait is replaced by a
+  fresh one 15 min later (the night job only inside a night window).
 - The ids of attempted packages are stored (commit()) before the install
   is triggered, when verification fails and when the metadata refuses
   the package; they are never tried automatically again, which prevents
   reboot and download loops. The user can still install them by hand.
 - A 15 min partial wake lock covers the copy for uncrypt until the
   reboot.
+
+The WorkManager in AOSP's prebuilts (2.12.0-alpha01) reschedules a work
+that stays enqueued after a run (a periodic work, or a one-time work
+that returned Result.retry()) by cancelling its job and scheduling it
+again, without checking whether another scheduling pass got there first.
+When one did, the work stays marked as scheduled without a job and never
+runs again; on a tablet this happened at a boot where a one-shot boot
+check and an overdue periodic check ran together. So no WorkManager
+operation of this feature may land between a check's end and its
+rescheduling: the check waits for its download-step enqueue to complete,
+the download step starts a minute later, the boot check leaves a running
+periodic check alone, and the install jobs never return Result.retry().
 
 Workers start UpdaterService as a foreground service (allowed from the
 background by START_ACTIVITIES_FROM_BACKGROUND); the service goes
@@ -41,13 +60,13 @@ permissions.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  .../lineageos/updater/UpdaterReceiver.java    |   2 +
- .../updater/autoinstall/AutoInstall.kt        | 250 ++++++++++++++++++
- .../updater/autoinstall/AutoInstallPolicy.kt  | 128 +++++++++
- .../updater/autoinstall/AutoInstallWorkers.kt | 164 ++++++++++++
+ .../updater/autoinstall/AutoInstall.kt        | 281 ++++++++++++++++++
+ .../updater/autoinstall/AutoInstallPolicy.kt  | 128 ++++++++
+ .../updater/autoinstall/AutoInstallWorkers.kt | 173 +++++++++++
  .../updater/controller/UpdaterService.java    |  26 ++
  .../updater/deviceinfo/DeviceInfoUtils.kt     |   5 +
- .../updatescheck/UpdatesCheckWorker.kt        |   4 +
- 7 files changed, 579 insertions(+)
+ .../updatescheck/UpdatesCheckWorker.kt        |  63 +++-
+ 7 files changed, 675 insertions(+), 3 deletions(-)
  create mode 100644 app/src/main/java/org/lineageos/updater/autoinstall/AutoInstall.kt
  create mode 100644 app/src/main/java/org/lineageos/updater/autoinstall/AutoInstallPolicy.kt
  create mode 100644 app/src/main/java/org/lineageos/updater/autoinstall/AutoInstallWorkers.kt
@@ -74,10 +93,10 @@ index d143b02..d6fe200 100644
              String downloadId = pref.getString(Constants.PREF_NEEDS_REBOOT_ID, null);
 diff --git a/app/src/main/java/org/lineageos/updater/autoinstall/AutoInstall.kt b/app/src/main/java/org/lineageos/updater/autoinstall/AutoInstall.kt
 new file mode 100644
-index 0000000..d319f09
+index 0000000..f32e92b
 --- /dev/null
 +++ b/app/src/main/java/org/lineageos/updater/autoinstall/AutoInstall.kt
-@@ -0,0 +1,250 @@
+@@ -0,0 +1,281 @@
 +/*
 + * SPDX-FileCopyrightText: The LineageOS Project
 + * SPDX-License-Identifier: Apache-2.0
@@ -94,6 +113,7 @@ index 0000000..d319f09
 +import androidx.work.ExistingWorkPolicy
 +import androidx.work.NetworkType
 +import androidx.work.OneTimeWorkRequestBuilder
++import androidx.work.Operation
 +import androidx.work.WorkManager
 +import androidx.work.workDataOf
 +import org.lineageos.updater.controller.UpdaterController
@@ -129,6 +149,24 @@ index 0000000..d319f09
 +
 +    private val WAKE_LOCK_TIMEOUT: Duration = Duration.ofMinutes(15)
 +
++    /**
++     * The download step starts this long after a check. The WorkManager build in the tree
++     * (2.12.0-alpha01 of AOSP's prebuilts) reschedules a work that stays enqueued after a run
++     * (a periodic work, or a one-time work that returned Result.retry()) by cancelling its job
++     * and scheduling it again, without checking whether some other scheduling pass got there
++     * first; when one did (an enqueue or another work's end between the run's end and its own
++     * rescheduling), the work stays marked as scheduled with no job and never runs again. So
++     * the check waits for this enqueue before it ends, the download step's own end is kept a
++     * minute away, and the install works never ask for a retry ([INSTALL_RETRY_DELAY]).
++     */
++    private val DOWNLOAD_AFTER_CHECK: Duration = Duration.ofMinutes(1)
++
++    /**
++     * An install work that has to wait is replaced by a fresh one (a new id, which the old
++     * run's rescheduling cannot touch) that runs this long later, at the next idle window.
++     */
++    val INSTALL_RETRY_DELAY: Duration = Duration.ofMinutes(15)
++
 +    /** Serializes the workers' check-then-act sequences (they run in this process). */
 +    internal val lock = Any()
 +
@@ -144,20 +182,23 @@ index 0000000..d319f09
 +    @JvmStatic
 +    fun isAutoIntent(intent: Intent?) = intent?.getBooleanExtra(EXTRA_AUTO, false) == true
 +
-+    /** BOOT_COMPLETED: check for updates once. */
++    /** BOOT_COMPLETED: check for updates once (see UpdatesCheckWorker.scheduleBootCheck). */
 +    @JvmStatic
 +    fun onBoot(context: Context) {
 +        if (!isEnabled) return
 +        Log.i(TAG, "Boot: scheduling an update check")
-+        UpdatesCheckWorker.scheduleOneshotCheck(context)
++        UpdatesCheckWorker.scheduleBootCheck(context)
 +    }
 +
-+    /** A check fetched the server's list: look for something to download. */
-+    fun onCheckFinished(context: Context) {
-+        if (!isEnabled) return
++    /**
++     * A check fetched the server's list: look for something to download. Returns the enqueue,
++     * which the check waits for (see [DOWNLOAD_AFTER_CHECK]).
++     */
++    fun onCheckFinished(context: Context): Operation? {
++        if (!isEnabled) return null
 +        setDownloadFailures(context, 0)
 +        Log.i(TAG, "Check finished: scheduling the download step")
-+        enqueueDownload(context, Duration.ZERO)
++        return enqueueDownload(context, DOWNLOAD_AFTER_CHECK)
 +    }
 +
 +    /**
@@ -245,35 +286,44 @@ index 0000000..d319f09
 +        prefs(context).getInt(PREF_DOWNLOAD_FAILURES, 0)
 +
 +    private fun setDownloadFailures(context: Context, failures: Int) {
-+        prefs(context).edit().putInt(PREF_DOWNLOAD_FAILURES, failures).commit()
++        prefs(context).edit().putInt(PREF_DOWNLOAD_FAILURES, failures).apply()
 +    }
 +
-+    fun enqueueDownload(context: Context, delay: Duration) {
++    fun enqueueDownload(context: Context, delay: Duration): Operation {
 +        val request = OneTimeWorkRequestBuilder<AutoDownloadWorker>()
 +            .setConstraints(
 +                Constraints.Builder().setRequiredNetworkType(NetworkType.UNMETERED).build()
 +            )
 +            .setInitialDelay(delay)
 +            .build()
-+        WorkManager.getInstance(context)
++        return WorkManager.getInstance(context)
 +            .enqueueUniqueWork(WORK_DOWNLOAD, ExistingWorkPolicy.REPLACE, request)
 +    }
 +
 +    fun enqueueInstall(context: Context) {
++        enqueueChargingInstall(context, ExistingWorkPolicy.KEEP, Duration.ZERO)
++        enqueueNightInstall(context, ExistingWorkPolicy.KEEP)
++    }
++
++    fun enqueueChargingInstall(context: Context, policy: ExistingWorkPolicy, delay: Duration) {
 +        val request = OneTimeWorkRequestBuilder<AutoInstallWorker>()
 +            .setConstraints(
 +                Constraints.Builder().setRequiresDeviceIdle(true).setRequiresCharging(true).build()
 +            )
++            .setInitialDelay(delay)
 +            .build()
-+        WorkManager.getInstance(context)
-+            .enqueueUniqueWork(WORK_INSTALL_CHARGING, ExistingWorkPolicy.KEEP, request)
-+        enqueueNightInstall(context, ExistingWorkPolicy.KEEP)
++        WorkManager.getInstance(context).enqueueUniqueWork(WORK_INSTALL_CHARGING, policy, request)
 +    }
 +
-+    fun enqueueNightInstall(context: Context, policy: ExistingWorkPolicy) {
++    /** Runs in the next night window, and not before [minDelay]. */
++    fun enqueueNightInstall(
++        context: Context,
++        policy: ExistingWorkPolicy,
++        minDelay: Duration = Duration.ZERO,
++    ) {
 +        val request = OneTimeWorkRequestBuilder<AutoInstallWorker>()
 +            .setConstraints(Constraints.Builder().setRequiresDeviceIdle(true).build())
-+            .setInitialDelay(AutoInstallPolicy.delayToNight(LocalDateTime.now()))
++            .setInitialDelay(maxOf(AutoInstallPolicy.delayToNight(LocalDateTime.now()), minDelay))
 +            .setInputData(workDataOf(KEY_NIGHT to true))
 +            .build()
 +        WorkManager.getInstance(context).enqueueUniqueWork(WORK_INSTALL_NIGHT, policy, request)
@@ -309,7 +359,7 @@ index 0000000..d319f09
 +        context.startForegroundService(intent)
 +        true
 +    } catch (e: Exception) {
-+        Log.i(TAG, "Could not start UpdaterService for ${intent.action}: $e")
++        Log.e(TAG, "Could not start UpdaterService for ${intent.action}: $e")
 +        false
 +    }
 +
@@ -464,10 +514,10 @@ index 0000000..f6eea5a
 +}
 diff --git a/app/src/main/java/org/lineageos/updater/autoinstall/AutoInstallWorkers.kt b/app/src/main/java/org/lineageos/updater/autoinstall/AutoInstallWorkers.kt
 new file mode 100644
-index 0000000..40f0d4e
+index 0000000..e300f31
 --- /dev/null
 +++ b/app/src/main/java/org/lineageos/updater/autoinstall/AutoInstallWorkers.kt
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,173 @@
 +/*
 + * SPDX-FileCopyrightText: The LineageOS Project
 + * SPDX-License-Identifier: Apache-2.0
@@ -619,13 +669,22 @@ index 0000000..40f0d4e
 +        return Result.success()
 +    }
 +
-+    /** Transient "not now": again at the next idle window, or at the next night. */
++    /**
++     * Transient "not now": a fresh work after [AutoInstall.INSTALL_RETRY_DELAY] at the next idle
++     * window, the night work only inside a night window (one that would start after it moves on
++     * to the next night). Never Result.retry() (see [AutoInstall.INSTALL_RETRY_DELAY]).
++     */
 +    private fun later(context: Context, night: Boolean): Result {
-+        if (night && !AutoInstallPolicy.isNight(LocalDateTime.now().hour)) {
-+            AutoInstall.enqueueNightInstall(context, ExistingWorkPolicy.REPLACE)
-+            return Result.success()
++        if (night) {
++            AutoInstall.enqueueNightInstall(
++                context, ExistingWorkPolicy.REPLACE, AutoInstall.INSTALL_RETRY_DELAY
++            )
++        } else {
++            AutoInstall.enqueueChargingInstall(
++                context, ExistingWorkPolicy.REPLACE, AutoInstall.INSTALL_RETRY_DELAY
++            )
 +        }
-+        return Result.retry()
++        return Result.success()
 +    }
 +
 +    private companion object {
@@ -698,47 +757,144 @@ index 58eb810..430eece 100644
              case DELETED: {
                  stopForeground(STOP_FOREGROUND_DETACH);
 diff --git a/app/src/main/java/org/lineageos/updater/deviceinfo/DeviceInfoUtils.kt b/app/src/main/java/org/lineageos/updater/deviceinfo/DeviceInfoUtils.kt
-index 126a7a4..5e65475 100644
+index 126a7a4..8adebb5 100644
 --- a/app/src/main/java/org/lineageos/updater/deviceinfo/DeviceInfoUtils.kt
 +++ b/app/src/main/java/org/lineageos/updater/deviceinfo/DeviceInfoUtils.kt
-@@ -13,6 +13,7 @@ object DeviceInfoUtils : SettingsLibDeviceInfoUtils() {
+@@ -20,6 +20,7 @@ object DeviceInfoUtils : SettingsLibDeviceInfoUtils() {
+     private const val PROP_NEXT_DEVICE = "ro.updater.next_device"
+     private const val PROP_RELEASE_TYPE = "ro.lineage.releasetype"
+     private const val PROP_UPDATER_ALLOW_DOWNGRADING = "lineage.updater.allow_downgrading"
++    private const val PROP_UPDATER_AUTO_INSTALL = "lineage.updater.auto_install"
+     private const val PROP_UPDATER_URI = "lineage.updater.uri"
+     private const val PROP_UPDATE_RECOVERY = "persist.vendor.recovery_update"
  
-     private const val PROP_AB_DEVICE = "ro.build.ab_update"
-     private const val PROP_ALLOW_MAJOR_UPGRADES = "lineage.updater.allow_major_upgrades"
-+    private const val PROP_AUTO_INSTALL = "lineage.updater.auto_install"
-     private const val PROP_BUILD_DATE = "ro.build.date.utc"
-     private const val PROP_BUILD_VERSION = "ro.lineage.build.version"
-     private const val PROP_BUILD_VERSION_INCREMENTAL = "ro.build.version.incremental"
 @@ -53,6 +54,10 @@ object DeviceInfoUtils : SettingsLibDeviceInfoUtils() {
      val isDowngradingAllowed: Boolean
          get() = SystemProperties.getBoolean(PROP_UPDATER_ALLOW_DOWNGRADING, false)
  
 +    @JvmStatic
 +    val isAutoInstallEnabled: Boolean
-+        get() = SystemProperties.getBoolean(PROP_AUTO_INSTALL, false)
++        get() = SystemProperties.getBoolean(PROP_UPDATER_AUTO_INSTALL, false)
 +
      @JvmStatic
      val isMajorUpdateAllowed: Boolean
          get() = SystemProperties.getBoolean(PROP_ALLOW_MAJOR_UPGRADES, false)
 diff --git a/app/src/main/java/org/lineageos/updater/updatescheck/UpdatesCheckWorker.kt b/app/src/main/java/org/lineageos/updater/updatescheck/UpdatesCheckWorker.kt
-index 49dce2a..3c20580 100644
+index 49dce2a..0471aa5 100644
 --- a/app/src/main/java/org/lineageos/updater/updatescheck/UpdatesCheckWorker.kt
 +++ b/app/src/main/java/org/lineageos/updater/updatescheck/UpdatesCheckWorker.kt
-@@ -22,6 +22,7 @@ import kotlinx.coroutines.Dispatchers
+@@ -15,15 +15,19 @@ import androidx.work.ExistingWorkPolicy
+ import androidx.work.NetworkType
+ import androidx.work.OneTimeWorkRequestBuilder
+ import androidx.work.PeriodicWorkRequestBuilder
++import androidx.work.WorkInfo
+ import androidx.work.WorkManager
+ import androidx.work.WorkerParameters
++import androidx.work.await
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Dispatchers
  import kotlinx.coroutines.SupervisorJob
  import kotlinx.coroutines.launch
  import org.lineageos.updater.UpdaterApplication
 +import org.lineageos.updater.autoinstall.AutoInstall
  import org.lineageos.updater.data.CheckInterval
  import kotlin.time.Duration.Companion.hours
++import kotlin.time.Duration.Companion.seconds
  import kotlin.time.toJavaDuration
-@@ -36,6 +37,9 @@ class UpdatesCheckWorker(
+ 
+ class UpdatesCheckWorker(
+@@ -36,6 +40,11 @@ class UpdatesCheckWorker(
              val fetchedAt = application.updatesRepository.fetchUpdates()
              if (fetchedAt != null) {
                  application.appStateRepository.setLastCheckedTimestamp(fetchedAt)
-+                AutoInstall.onCheckFinished(applicationContext)
++                // Wait for the enqueue: it must not be scheduled after this run has ended
++                // (see AutoInstall.DOWNLOAD_AFTER_CHECK).
++                AutoInstall.onCheckFinished(applicationContext)?.await()
 +            } else if (AutoInstall.isEnabled) {
 +                return Result.retry() // no validated network yet: do not lose the boot check
              }
              Result.success()
          } catch (e: Exception) {
+@@ -60,16 +69,59 @@ class UpdatesCheckWorker(
+         }
+ 
+         @JvmStatic
+-        fun scheduleOneshotCheck(context: Context) {
++        fun scheduleOneshotCheck(
++            context: Context,
++            policy: ExistingWorkPolicy = ExistingWorkPolicy.KEEP,
++        ) {
+             WorkManager.getInstance(context).enqueueUniqueWork(
+                 WORK_NAME_ONESHOT,
+-                ExistingWorkPolicy.KEEP,
++                policy,
+                 OneTimeWorkRequestBuilder<UpdatesCheckWorker>()
+                     .setConstraints(networkConstraints)
+                     .build(),
+             )
+         }
+ 
++        /**
++         * The check after a boot, for unattended installs. With periodic checks on it is the
++         * periodic work itself, enqueued with UPDATE and moved to now (WorkManager keeps at
++         * least 15 min after the previous run), so that a one-shot and a periodic check never
++         * run at once, and UPDATE schedules a job again for periodic work that lost it. If the
++         * periodic check is running already (it was overdue), that run is the boot check and the
++         * work is left alone: an UPDATE landing right at its end could make WorkManager drop its
++         * next job (see AutoInstall.DOWNLOAD_AFTER_CHECK). With periodic checks off it is the
++         * one-shot check, enqueued with REPLACE so that one left without a job cannot block it.
++         */
++        @JvmStatic
++        fun scheduleBootCheck(context: Context) {
++            CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
++                val prefs =
++                    (context.applicationContext as UpdaterApplication).userPreferencesRepository
++                if (!prefs.getPeriodicCheckEnabled()) {
++                    scheduleOneshotCheck(context, ExistingWorkPolicy.REPLACE)
++                    return@launch
++                }
++                val running = try {
++                    WorkManager.getInstance(context)
++                        .getWorkInfosForUniqueWork(WORK_NAME_PERIODIC).get()
++                        .any { it.state == WorkInfo.State.RUNNING }
++                } catch (e: Exception) {
++                    Log.e(AutoInstall.TAG, "Boot check: no state of the periodic check", e)
++                    false
++                }
++                if (running) {
++                    Log.i(AutoInstall.TAG, "Boot check: the periodic check is running already")
++                    return@launch
++                }
++                enqueuePeriodicCheck(
++                    context,
++                    prefs.getCheckInterval(),
++                    ExistingPeriodicWorkPolicy.UPDATE,
++                    nextRunAt = System.currentTimeMillis(),
++                )
++            }
++        }
++
+         @JvmStatic
+         fun schedulePeriodicCheck(context: Context) {
+             CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
+@@ -106,11 +158,16 @@ class UpdatesCheckWorker(
+             context: Context,
+             interval: CheckInterval,
+             policy: ExistingPeriodicWorkPolicy,
++            nextRunAt: Long? = null,
+         ) {
++            // With unattended installs a failed check is retried (doWork), and the periodic
++            // work is also the boot check: retry it as soon as a one-shot check would.
++            val backoff = if (AutoInstall.isEnabled) 30.seconds else 1.hours
+             val request =
+                 PeriodicWorkRequestBuilder<UpdatesCheckWorker>(interval.duration.toJavaDuration())
+-                    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 1.hours.toJavaDuration())
++                    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, backoff.toJavaDuration())
+                     .setConstraints(networkConstraints)
++                    .apply { if (nextRunAt != null) setNextScheduleTimeOverride(nextRunAt) }
+                     .build()
+ 
+             WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+-- 
+2.55.0
+

@@ -34,6 +34,25 @@ usb=$(cat /sys/class/android_usb/android0/state 2>/dev/null)
 case "$usb" in ""|DISCONNECTED|CONNECTED|CONFIGURED) ok "android_usb state (${usb:-node absent})";; *) no "android_usb state \"$usb\"";; esac
 [ -r /proc/config.gz ] && ok "/proc/config.gz readable" || no "/proc/config.gz missing"
 zcat /proc/config.gz 2>/dev/null | grep -q "^CONFIG_INIT_STACK_ALL_ZERO=y" && ok "kernel stack initialisation (INIT_STACK_ALL_ZERO)" || no "CONFIG_INIT_STACK_ALL_ZERO is off"
+# Slab caches: a kernel built without merging has no alias link in /sys/kernel/slab, every
+# cache is a directory of its own. The slab memory is what that costs.
+al=$(ls -l /sys/kernel/slab 2>/dev/null | grep -c "^l"); nm=$(ls /sys/kernel/slab 2>/dev/null | wc -l)
+if zcat /proc/config.gz 2>/dev/null | grep -q "^# CONFIG_SLAB_MERGE_DEFAULT is not set"; then
+	[ "$al" = 0 ] && [ "$nm" -gt 0 ] && ok "slab caches are not merged ($nm caches, no alias)" || no "slab merging is off in the configuration, but /sys/kernel/slab has $al aliases among $nm names"
+else
+	nfo "slab caches are merged: $al aliases among $nm names (an older kernel of the fork)"
+fi
+# KASLR: S-Boot passes no seed, so without one the image sits where it was linked plus the load
+# address's misalignment, in the first 64 GB of the vmalloc area (_stext ffffff80........).
+# Kernels with RANDOMIZE_BASE_SEED_FALLBACK make a seed themselves and are 64 to 192 GB higher.
+kp=$(cat /proc/sys/kernel/kptr_restrict); echo 1 > /proc/sys/kernel/kptr_restrict
+st=$(grep -m1 " T _stext$" /proc/kallsyms | cut -d" " -f1); echo "$kp" > /proc/sys/kernel/kptr_restrict
+if zcat /proc/config.gz 2>/dev/null | grep -q "^CONFIG_RANDOMIZE_BASE_SEED_FALLBACK=y"; then
+	case "$st" in ""|ffffff80*) no "the kernel image is not at a randomised address (_stext ${st:-could not be read})";; *) ok "the kernel image is at a randomised address (KASLR with a seed made in the kernel)";; esac
+else
+	case "$st" in ffffff80*) nfo "the kernel image is at its link address: KASLR has no seed (an older kernel of the fork)";; *) nfo "the kernel image is not at its link address";; esac
+fi
+nfo "slab memory, kB: $(grep -E "^(Slab|SReclaimable|SUnreclaim):" /proc/meminfo | tr -s " " | cut -d" " -f1,2 | tr "\n" " ")"
 
 # The board: with a wrong EMS binding every CPU has capacity 0, and schedutil sits on the lowest step.
 caps=""; z=0

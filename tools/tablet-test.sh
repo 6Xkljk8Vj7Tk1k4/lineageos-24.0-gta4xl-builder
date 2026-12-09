@@ -37,7 +37,9 @@ ONLY="$*"
 mkdir -p "$OUT"
 REPORT="$OUT/report.md"
 # Lines that are known and harmless on this build (counted, but not reported as new errors).
-KNOWN='dac_override.*comm="irq/[0-9]+-1198000|gpsd.*handle_sgee_aiding_request|RILD.*(Oem OnRequestComplete|OemClient::ProcessBuffer)|GnssUtilsJni.*setSetId|E/ConstraintLayout|WifiBlocklistMonitor|Cannot abort scan|RILD.*(NeedChnNullApn|SecGetFd|FillQosFlowInfo)|RILC.*RIL_GetFd|SST-0.*handlePollStateResult|NRM-I-0.*service not connected|WifiStaIfaceAidlImpl.*getTwtCapabilities|WifiChipAidlImpl.*getMode|wifi-service.*(DFS flag|radio mode change callback|SupportedIfaceCombinations)|E/DhcpClient|SmsApplication.*\(fixing\)|bluetooth.*is not declared|enableSwbNative|keystore2|ConfigCommonOutputCrop|SensorsHub.*Meta event|addFrozenStateChangeCallback|retrieve passpoint|pixel-thermal.*(AIDL Stats service|thermal stats)|WifiStaIfaceAidlImpl.*(stopRssiMonitoring|setDtimMultiplier)|CASS_DEBUG|RILClient|comm="cass"|charger_vendor|AppOps.*attributionTag|pixel-thermal.*cooling device|ImeiPreference|setState is called with an earlier timestamp|updateValue is called with a value|/sys/kernel/dmabuf|prog_dmabufIter|Passpoint|Wiphy index not recorded|trace_pipe|WindowOrganizerController|a96t3x6|gpio_to_desc|Unrecognized and/or unsupported format|audit: rate limit|audit_lost|ConnectivityService is null in handleBindApplication|wifiaware|WifiShellCommand|E/lshal|libbinder.Parcel.*NULL string|GetServerConfigurableFlag|Satellite|DlbDlbEffect|comm="vaultkeeperd"|comm="ESAR"|comm="OCR"|RILD.*(IO channel write error|SehChannelCallback == null|send SSAC info to IMS)|wifi-service.*Unknown iface name|WifiChipAidlImpl.*getUsableChannels|comm="rild".*(default_prop|system_prop)|comm="cbd"|servicemanager.*hal_power_default|OMXNodeInstance.*UnsupportedIndex|Failed to get surface config from BQ|ScreenRecorder.*getUniqueId|RILD.*nlmsg_type|SystemServiceRegistry|mediaprovider_app.*shell_data_file|mali_winsys.*chroma siting|libcsc.*csc_deinit|SensorListener.*not enabled yet|Failed to query component interface|ExynosCameraStreamManagerSec|Codec2-ComponentInterface.*failed config|Binder transaction failure.*BR_(FROZEN|DEAD)_REPLY|FeatureFlagsImplExport|BpTransactionCompletedListener|ConsumerBase.*abandoned'
+# scontext=u:r:shell ... sysfs_battery: kernel_flash.sh binstall reads the battery files over adb
+# in the first minute after a start, before adbd runs as root.
+KNOWN='dac_override.*comm="irq/[0-9]+-1198000|scontext=u:r:shell:s0 tcontext=u:object_r:sysfs_battery:s0|gpsd.*handle_sgee_aiding_request|RILD.*(Oem OnRequestComplete|OemClient::ProcessBuffer)|GnssUtilsJni.*setSetId|E/ConstraintLayout|WifiBlocklistMonitor|Cannot abort scan|RILD.*(NeedChnNullApn|SecGetFd|FillQosFlowInfo)|RILC.*RIL_GetFd|SST-0.*handlePollStateResult|NRM-I-0.*service not connected|WifiStaIfaceAidlImpl.*getTwtCapabilities|WifiChipAidlImpl.*getMode|wifi-service.*(DFS flag|radio mode change callback|SupportedIfaceCombinations)|E/DhcpClient|SmsApplication.*\(fixing\)|bluetooth.*is not declared|enableSwbNative|keystore2|ConfigCommonOutputCrop|SensorsHub.*Meta event|addFrozenStateChangeCallback|retrieve passpoint|pixel-thermal.*(AIDL Stats service|thermal stats)|WifiStaIfaceAidlImpl.*(stopRssiMonitoring|setDtimMultiplier)|CASS_DEBUG|RILClient|comm="cass"|charger_vendor|AppOps.*attributionTag|pixel-thermal.*cooling device|ImeiPreference|setState is called with an earlier timestamp|updateValue is called with a value|/sys/kernel/dmabuf|prog_dmabufIter|Passpoint|Wiphy index not recorded|trace_pipe|WindowOrganizerController|a96t3x6|gpio_to_desc|Unrecognized and/or unsupported format|audit: rate limit|audit_lost|ConnectivityService is null in handleBindApplication|wifiaware|WifiShellCommand|E/lshal|libbinder.Parcel.*NULL string|GetServerConfigurableFlag|Satellite|DlbDlbEffect|comm="vaultkeeperd"|comm="ESAR"|comm="OCR"|RILD.*(IO channel write error|SehChannelCallback == null|send SSAC info to IMS)|wifi-service.*Unknown iface name|WifiChipAidlImpl.*getUsableChannels|comm="rild".*(default_prop|system_prop)|comm="cbd"|servicemanager.*hal_power_default|OMXNodeInstance.*UnsupportedIndex|Failed to get surface config from BQ|ScreenRecorder.*getUniqueId|RILD.*nlmsg_type|SystemServiceRegistry|mediaprovider_app.*shell_data_file|mali_winsys.*chroma siting|libcsc.*csc_deinit|SensorListener.*not enabled yet|Failed to query component interface|ExynosCameraStreamManagerSec|Codec2-ComponentInterface.*failed config|Binder transaction failure.*BR_(FROZEN|DEAD)_REPLY|FeatureFlagsImplExport|BpTransactionCompletedListener|ConsumerBase.*abandoned'
 
 a() { adb -s "$SERIAL" shell "$@" 2>/dev/null | tr -d '\r'; }
 PASSN=0; FAILN=0; FAILS=""
@@ -53,6 +55,11 @@ wait_for() {   # wait_for <seconds> <command producing expected> <expected>  -> 
 # suspend, the log's clock does not, so after a day the two are hours apart and a cut at the
 # uptime would drop every line.
 kclock() { a 'dmesg | tail -n 1' | sed -E 's/^\[ *([0-9]+)\..*/\1/' | grep -E '^[0-9]+$' || echo 0; }
+# ksince SECONDS: the kernel log from that second of its clock on. The time is taken from the
+# line, not from awk's first field: below 10000 s dmesg pads the stamp ("[ 2265.141589]"), the
+# first field is then "[" and compares as 0, which would drop every kernel line of the first
+# 2.8 hours after a start.
+ksince() { a dmesg | awk -v s="$1" '{ t = $0; sub(/^\[ */, "", t); if (t + 0 >= s) print }'; }
 keyguard_showing() { [ "$(a 'dumpsys window policy' | grep -m1 -oE 'showing=(true|false)')" = "showing=true" ]; }
 pull() { adb -s "$SERIAL" pull "$1" "$2" >/dev/null 2>&1 </dev/null; }
 push() { adb -s "$SERIAL" push "$1" "$2" >/dev/null 2>&1 </dev/null; }
@@ -128,7 +135,7 @@ log_delta() {
         echo "## events"; a "logcat -d -b events -v brief -T '$ts'" | grep -E 'am_crash|am_anr|am_native_crash|am_wtf'
         echo "## crash"; a "logcat -d -b crash -v brief -T '$ts'" | grep -vE '^-+ beginning'
         echo "## dmesg since $up s on its clock"
-        a dmesg | awk -v s="$up" '{ t=$1; gsub(/[\[\]]/,"",t); if (t+0 >= s) print }'
+        ksince "$up"
     } > "$f"
     local e eu avc avcu crash kern
     e=$(grep -cE '^[EF]/' "$f"); eu=$(grep -E '^[EF]/' "$f" | grep -vcE "$KNOWN")
@@ -201,16 +208,19 @@ t_services() {
 t_storage() {
     info "$(a 'df -h /data' | tail -1 | awk '{print "/data "$2" total, "$4" free ("$5" used)"}'), $(a 'mount | grep -m1 " /data " | awk "{print \$5}"') + $(a 'mount | grep -m1 "/storage/emulated" | awk "{print \$5}"') on /sdcard"
     if a 'logcat -d -b main | grep -q "Using FUSE passthrough"'; then pass "FUSE passthrough enabled (logcat since boot)"; else info "FUSE passthrough line not in the logcat buffer any more (buffer rotated)"; fi
-    local w r w2 r2
-    w=$(a 'dd if=/dev/zero of=/sdcard/Movies/.tt_write bs=4M count=32 conv=fsync 2>&1 | tail -1 | grep -oE "[0-9.]+ ?[MG]B?/s"')
-    a 'echo 3 > /proc/sys/vm/drop_caches'
-    r=$(a 'dd if=/sdcard/Movies/.tt_write of=/dev/null bs=4M 2>&1 | tail -1 | grep -oE "[0-9.]+ ?[MG]B?/s"')
+    local w="" r="" w2 r2
+    if [ "$CE" = 1 ]; then
+        w=$(a 'dd if=/dev/zero of=/sdcard/Movies/.tt_write bs=4M count=32 conv=fsync 2>&1 | tail -1 | grep -oE "[0-9.]+ ?[MG]B?/s"')
+        a 'echo 3 > /proc/sys/vm/drop_caches'
+        r=$(a 'dd if=/sdcard/Movies/.tt_write of=/dev/null bs=4M 2>&1 | tail -1 | grep -oE "[0-9.]+ ?[MG]B?/s"')
+    fi
     w2=$(a 'dd if=/dev/zero of=/data/local/tmp/.tt_write bs=4M count=32 conv=fsync 2>&1 | tail -1 | grep -oE "[0-9.]+ ?[MG]B?/s"')
     a 'echo 3 > /proc/sys/vm/drop_caches'
     r2=$(a 'dd if=/data/local/tmp/.tt_write of=/dev/null bs=4M 2>&1 | tail -1 | grep -oE "[0-9.]+ ?[MG]B?/s"')
     a 'rm -f /sdcard/Movies/.tt_write /data/local/tmp/.tt_write'
-    info "128 MB via /sdcard (FUSE): write $w, read $r; via /data directly: write $w2, read $r2"
-    [ -n "$r" ] && pass "sdcard write/read works" || fail "sdcard dd failed"
+    info "128 MB via /sdcard (FUSE): write ${w:--}, read ${r:--}; via /data directly: write $w2, read $r2"
+    if [ "$CE" != 1 ]; then info "SKIPPED /sdcard: not unlocked since the start, the owner's storage is still encrypted"
+    elif [ -n "$r" ]; then pass "sdcard write/read works"; else fail "sdcard dd failed"; fi
     chk "fs errors in dmesg since boot" "$(a 'dmesg | grep -cE "EXT4-fs error|F2FS-fs.*error|I/O error|Buffer I/O"')" 0
     dev storage.sh
 }
@@ -219,6 +229,9 @@ t_memory_cpu() {
     info "lmkd kills since boot: $(a 'logcat -d -b events | grep -c am_kill'), oom in dmesg: $(a 'dmesg | grep -ci "out of memory"')"
     info "governor $(a cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor)/$(a cat /sys/devices/system/cpu/cpu4/cpufreq/scaling_governor), cur MHz: $(a 'cat /sys/devices/system/cpu/cpufreq/policy*/scaling_cur_freq' | awk '{printf "%d ", $1/1000}'), max: $(a 'cat /sys/devices/system/cpu/cpufreq/policy*/cpuinfo_max_freq' | awk '{printf "%d ", $1/1000}')"
     busy_check 5 "with the screen on"
+    info "load average $(a 'cut -d" " -f1-3 /proc/loadavg') (older kernels of the fork never went below 11: their threads that wait for the secure world counted as load)"
+    dev reclaim.sh
+    info "app compaction: $(a 'dumpsys activity settings' | grep -m1 -oE 'use_compaction=[a-z]+' || echo 'use_compaction not in dumpsys activity settings'), compactions since boot: $(a 'logcat -d -b events' | grep -c am_compact)"
     # Four busy loops for 4 s. The frequency two seconds in is compared with the cluster's
     # lowest step, not with the frequency before: the cluster goes from 40 to 80 C within a
     # second and the thermal governor then caps it below what an idle-time burst reached.
@@ -383,7 +396,7 @@ t_audio() {
     v=$(a 'cmd media_session volume --stream 3 --get 2>&1' | grep -oE 'volume is [0-9]+ in range \[0\.\.[0-9]+\]')
     VOL_WAS=$(awk '{ print $3 }' <<<"$v"); max=$(grep -oE '[0-9]+\]' <<<"$v" | tr -d ']')
     a 'input keyevent KEYCODE_VOLUME_UP'; sleep 1; a 'input keyevent KEYCODE_VOLUME_DOWN'; sleep 2
-    local n; n=$(a dmesg | awk -v s="$up" '{ t=$1; gsub(/[\[\]]/,"",t); if (t+0 >= s) print }' | grep -c 'abox.*pm qos')
+    local n; n=$(ksince "$up" | grep -c 'abox.*pm qos')
     [ "$n" -gt 0 ] && pass "audio path woke up for the volume tone (ABOX qos requests: $n)" || info "no ABOX activity on volume keys (tone may be disabled)"
     chk "audioserver running" "$(a getprop init.svc.audioserver)" running
     # Speaker and microphone together, without a person listening: a 1 kHz tone on the media
@@ -398,8 +411,18 @@ t_audio() {
         else fail "speaker to microphone: ${r:-no result} (the tone has to stand 20 dB above its level before)"; fi
     fi
     a "cmd media_session volume --stream 3 --set $VOL_WAS" >/dev/null; VOL_WAS=""
+    # Every write to the amplifier (TAS2562 on hsi2c@11D10000, irq 123) used to be followed by
+    # one more interrupt after the transfer: "invalid irq", 53 to 66 lines per start and more
+    # whenever playback started or stopped (fixed in the fork's I2C driver)
+    sleep 3
+    # What is left after the fix comes with INT_STATUS 0: the interrupt was already on its way
+    # when the status was cleared, nothing is latched. Only a line with a status counts.
+    n=$(ksince "$up" | grep 'invalid irq' | grep -vc 'INT_STATUS 0x00000000')
+    chk "no interrupt with a latched status outside a transfer on the amplifier's I2C bus while the tone played (\"invalid irq\" lines)" "$n" 0
+    info "interrupts outside a transfer with nothing latched (INT_STATUS 0, harmless): $(ksince "$up" | grep -c 'invalid irq.*INT_STATUS 0x00000000') (before the fix: 41 to 48 lines per tone)"
 }
 t_screenrecord() {
+    if [ "$CE" != 1 ]; then info "SKIPPED: not unlocked since the start, there is no /sdcard to record to"; return; fi
     local ts; ts=$(a "date '+%m-%d %H:%M:%S.000'")
     a 'rm -f /sdcard/Movies/tt_test.mp4; screenrecord --time-limit 5 --size 1280x800 --bit-rate 4000000 /sdcard/Movies/tt_test.mp4' >/dev/null
     local sz; sz=$(a 'stat -c %s /sdcard/Movies/tt_test.mp4 2>/dev/null')
@@ -434,7 +457,7 @@ cam_capture() {
 }
 t_camera() {
     if ! wait_unlock; then info "SKIPPED: screen locked"; return; fi
-    local side front r long min id_rear=""
+    local side front r long min id_rear="" up; up=$(kclock)
     CAM_COMP=$(a 'cmd package resolve-activity --brief -a android.media.action.STILL_IMAGE_CAMERA -p org.lineageos.aperture' | tail -1)
     for side in rear front; do
         front=false; min=3000; [ $side = front ] && { front=true; min=2400; }
@@ -464,6 +487,17 @@ t_camera() {
     else fail "no new .mp4 in DCIM/Camera (newest: ${CAM_FILE:-none})"; fi
     a 'am force-stop org.lineageos.aperture'
     chk "camera provider still running" "$(a getprop init.svc.vendor.camera.provider)" running
+    # The 3DNR buffer (99.5 MB) and the face detection buffer (8 MB) were held from boot by older
+    # kernels of the fork; now the driver takes them when the first camera node opens and gives them back
+    # when the last one closes. A buffer address that outlived its buffer would show as an
+    # IOMMU fault (the driver then stops the kernel).
+    sleep 3
+    local km ni nd
+    km=$(ksince "$up")
+    ni=$(grep -c '_resourcemgr_init_dynamic_mem done' <<<"$km"); nd=$(grep -c '_resourcemgr_deinit_dynamic_mem done' <<<"$km")
+    if [ "$ni" -ge 1 ] && [ "$ni" = "$nd" ] && grep -q 'MCSC_DNR memory dva' <<<"$km"; then pass "camera buffers taken at open and given back at close ($ni times; 103 MB that were held from boot)"
+    else fail "camera buffers: $ni allocations and $nd releases in the kernel log, 3DNR buffer line $(grep -c 'MCSC_DNR memory dva' <<<"$km") times (expected equal counts and the line; an older kernel of the fork holds the buffers from boot)"; fi
+    chk "no IOMMU fault and no failed buffer allocation in the camera driver" "$(grep -ciE 'System MMU|sysmmu.*fault|fimc_is_fault|failed to allocate buffer for|failed to map VRA|alloc for FIMC-IS' <<<"$km")" 0
     info "active sensors during camera: $(a 'dumpsys sensorservice' | grep -cE 'active-count = [1-9]')"
 }
 CAM_VIDEO=""
@@ -518,10 +552,19 @@ t_packages() {
     info "disabled packages: $(a 'pm list packages -d' | sed s/package:// | paste -sd ,)"
 }
 t_security() {
-    local v
+    local v r
     chk "kernel.dmesg_restrict" "$(a cat /proc/sys/kernel/dmesg_restrict)" 1
     chk "kernel.kptr_restrict" "$(a cat /proc/sys/kernel/kptr_restrict)" 2
     chk "randomize_va_space" "$(a cat /proc/sys/kernel/randomize_va_space)" 2
+    # build.sh shuts module loading once boot has completed (MODULES_DISABLED, default on)
+    v=$(a cat /proc/sys/kernel/modules_disabled)
+    if [ -n "$(a 'ls /product/etc/init/gta4xl-builder-harden.rc 2>/dev/null')" ]; then
+        chk "kernel.modules_disabled (no module loading after boot)" "$v" 1
+        # The behaviour, not only the value: the kernel turns a load attempt away before it looks
+        # at the file (with loading open it would complain about the file's format instead).
+        r=$(a 'insmod /system/bin/sh 2>&1')
+        case "$r" in *"Operation not permitted"*) pass "a module load attempt by root is refused";; *) fail "a module load attempt by root is not refused: $r";; esac
+    else info "kernel.modules_disabled=$v, loaded modules: $(a 'cat /proc/modules | wc -l') (MODULES_DISABLED=off, or a build older than the switch)"; fi
     info "fs.protected_symlinks/hardlinks=$(a cat /proc/sys/fs/protected_symlinks)/$(a cat /proc/sys/fs/protected_hardlinks) (Android does not set them), tcp_syncookies: $(a 'cat /proc/sys/net/ipv4/tcp_syncookies 2>/dev/null || echo "sysctl missing: CONFIG_SYN_COOKIES is off in this kernel"')"
     info "perf_event_paranoid=$(a cat /proc/sys/kernel/perf_event_paranoid) (AOSP sets -1), unprivileged_bpf_disabled=$(a cat /proc/sys/kernel/unprivileged_bpf_disabled) (NetBpfLoad sets 0), ptrace_scope=$(a 'cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null || echo n/a')"
     v=$(a getprop ro.build.tags)
@@ -553,12 +596,12 @@ t_suspend() {
         while [ $n -lt 30 ]; do r=$(a 'cat /data/local/tmp/tt_pm 2>/dev/null'); [ -n "$r" ] && break; sleep 2; n=$((n+2)); done
         a 'rm -f /data/local/tmp/tt_pm; echo none > /sys/power/pm_test'
         # alarmtimer refuses a suspend when an alarm is due within two seconds: not a fault, try again
-        if [ "$r" != 0 ] && [ $try -lt 3 ] && a dmesg | awk -v s="$kl" '{ t=$1; gsub(/[\[\]]/,"",t); if (t+0 >= s) print }' | grep -q 'Callback failed on alarmtimer'; then alarms=$((alarms+1)); sleep 4; continue; fi
+        if [ "$r" != 0 ] && [ $try -lt 3 ] && ksince "$kl" | grep -q 'Callback failed on alarmtimer'; then alarms=$((alarms+1)); sleep 4; continue; fi
         break
     done
     [ $alarms = 0 ] || info "the kernel refused $alarms attempt(s) because an alarm was due within two seconds; tried again"
     chk "drivers' suspend and resume callbacks, one cycle in the kernel's test mode (exit status)" "${r:-no answer}" 0
-    chk "errors of that cycle in the kernel log" "$(a dmesg | awk -v s="$kl" '{ t=$1; gsub(/[\[\]]/,"",t); if (t+0 >= s) print }' | grep -ciE 'failed to (suspend|resume)|dpm_run_callback.*(error|returns -)|Some devices failed to suspend|Abort: ')" 0
+    chk "errors of that cycle in the kernel log" "$(ksince "$kl" | grep -ciE 'failed to (suspend|resume)|dpm_run_callback.*(error|returns -)|Some devices failed to suspend|Abort: ')" 0
     a 'input keyevent KEYCODE_WAKEUP'; sleep 3
     chk "screen back on" "$(a 'dumpsys power' | grep -m1 -oE 'mWakefulness=[A-Za-z]+' | cut -d= -f2)" Awake
     sleep 4; a 'cmd wifi status' | grep -q 'Wifi is connected' && pass "Wi-Fi still connected after wake" || fail "Wi-Fi not connected after wake"
@@ -595,6 +638,21 @@ t_vintf() {
     local errs miss other unw stale waived
     r=$(grep -F -m1 "Runtime info <==> Framework Compatibility Matrix?" <<<"$v" | sed -E 's/^.*\? +//')
     errs=$(grep -E '^ +(Missing config|For config) ' <<<"$v" | sed -E 's/^ +//' | LC_ALL=C sort -u)
+    # vintf stops at the first group of requirements that fails, and here that is the group
+    # without conditions: the conditional groups (for arm64: CFI, Shadow Call Stack, KFENCE,
+    # software PAN) are never reached. They are evaluated here, from the same matrix.
+    local lvl cond
+    lvl=$(grep -m1 -oE 'type="framework" level="[0-9]+"' <<<"$v" | grep -oE '[0-9]+')
+    adb -s "$SERIAL" exec-out "cat /system/etc/vintf/compatibility_matrix.${lvl:-0}.xml" > "$OUT/framework-matrix.xml" 2>/dev/null
+    adb -s "$SERIAL" exec-out 'zcat /proc/config.gz' > "$OUT/kernel-config.txt" 2>/dev/null
+    if [ -s "$OUT/framework-matrix.xml" ] && [ -s "$OUT/kernel-config.txt" ]; then
+        cond=$(python3 "$TT/kernel_cond_reqs.py" "$OUT/framework-matrix.xml" "$OUT/kernel-config.txt" "$(a uname -r)") \
+            || fail "the conditional kernel requirements could not be evaluated"
+        errs=$(printf '%s\n%s\n' "$errs" "$cond" | grep . | LC_ALL=C sort -u)
+        info "conditional kernel requirements of matrix level $lvl not met: $(sed -n 's/^Missing config //p' <<<"$cond" | paste -sd ' ')"
+    else
+        fail "no framework matrix for level ${lvl:-?} or no /proc/config.gz: the conditional kernel requirements were not checked"
+    fi
     miss=$(sed -n 's/^Missing config //p' <<<"$errs")
     other=$(grep -v '^Missing config ' <<<"$errs" | paste -sd ';')
     waived=$(awk '!/^#/ && NF { print $1 }' "$TT/kernel-config-waivers.txt" | LC_ALL=C sort -u)
@@ -655,6 +713,19 @@ t_tee() {
     # The kernel threads that carry the secure world must go back to sleep after use
     local b; b=$(cpu_busy 4 | awk '$3 ~ /^tz_worker/ && $1 >= 50 { printf "%s %s %%, ", $3, $1 }')
     [ -z "$b" ] && pass "TrustZone worker threads idle after use" || fail "TrustZone worker thread keeps running: ${b%, } of one core (the secure world keeps asking for that core; taking that core offline and online again, then one keystore operation, has stopped it before)"
+    # The kernel counts the workers' entries into the secure world and keeps the longest run
+    # of entries without a pause since boot (worker_diag). A stuck worker once ran for 38 minutes
+    # at 5600 entries a second; real work enters a few hundred times a second.
+    local d; d=$(a 'cat /sys/module/tzdev/parameters/worker_diag')
+    if grep -q '^cpu entries' <<<"$d"; then
+        r=$(awk '$1 ~ /^[0-7]$/ && NF >= 13 { e += $2; if ($6 + 0 >= lm) { lm = $6; lc = $1; lr = ($6 > 0 ? $7 * 1000 / $6 : 0) }
+                 if ($6 >= 10000 && $7 * 1000 / $6 >= 2000) bad = bad sprintf("core %s for %d s at %d entries a second, ", $1, $6 / 1000, $7 * 1000 / $6) }
+                 END { printf "%d %d %d %d|%s", e, lm, lc, lr, bad }' <<<"$d")
+        set -- ${r%%|*}
+        [ -z "${r#*|}" ] && pass "the secure world did not keep a worker busy since boot ($1 entries; longest run without a pause $2 ms on core $3, $4 entries a second)" || fail "the secure world kept calling a worker back since boot: ${r#*|}see /sys/module/tzdev/parameters/worker_diag and 'tz_worker_thread' in dmesg"
+        info "sockets between the worlds: $(grep -c '^sock ' <<<"$d"), with unread data: $(grep '^sock ' <<<"$d" | grep -cE ' (rd|wr|oob) [1-9]')"
+    else info "no /sys/module/tzdev/parameters/worker_diag (an older kernel of the fork)"; fi
+    chk "kernel threads that wait for the secure world sleep idle, not as load (states)" "$(a 'for p in $(pgrep "tz_worker|tz_iwsock|ree_time|scsi_srpmb"); do cut -d" " -f3 /proc/$p/stat; done' | sort -u | paste -sd,)" I
 }
 t_codecs() {
     # Each hardware encoder makes 30 frames, the matching hardware decoder has to turn them back
@@ -754,9 +825,12 @@ t_usb() {
     chk "USB back to adb alone (functions)" "$(usbfn)" ""
     chk "adb is root again after the switches" "$(a id -u)" 0
 }
+# The address of the kernel's _stext (root; kptr_restrict is put back). Not for reports.
+kaddr() { a 'k=$(cat /proc/sys/kernel/kptr_restrict); echo 1 > /proc/sys/kernel/kptr_restrict; grep -m1 " T _stext$" /proc/kallsyms | cut -d" " -f1; echo $k > /proc/sys/kernel/kptr_restrict'; }
 t_reboot() {
     [ "${REBOOT:-0}" = 1 ] || { info "SKIPPED (REBOOT=1 enables it; the tablet then waits for its PIN)"; return; }
-    local t0 n=0
+    local t0 n=0 k0 k1
+    k0=$(kaddr)
     adb -s "$SERIAL" reboot; t0=$(date +%s); sleep 5
     timeout 180 adb -s "$SERIAL" wait-for-device || { fail "the tablet is not back on adb 180 s after the restart command"; return; }
     while [ $n -lt 120 ] && [ "$(a getprop sys.boot_completed)" != 1 ]; do sleep 2; n=$((n+2)); done
@@ -764,6 +838,11 @@ t_reboot() {
     info "boot completed $(( $(date +%s) - t0 )) s after the restart command"
     adb -s "$SERIAL" root >/dev/null 2>&1; sleep 3; timeout 60 adb -s "$SERIAL" wait-for-device
     case "$(a getprop sys.boot.reason)" in reboot*) pass "boot reason $(a getprop sys.boot.reason)";; *) fail "boot reason $(a getprop sys.boot.reason), expected reboot";; esac
+    # KASLR: a kernel that makes its own seed (RANDOMIZE_BASE_SEED_FALLBACK) is somewhere else after every start
+    k1=$(kaddr)
+    if a 'zcat /proc/config.gz' | grep -q '^CONFIG_RANDOMIZE_BASE_SEED_FALLBACK=y'; then
+        [ -n "$k0" ] && [ -n "$k1" ] && [ "$k0" != "$k1" ] && pass "the kernel image is at another address after the restart" || fail "the kernel image is at the same address after the restart (or the address could not be read)"
+    else info "the kernel image is at the same address after the restart: $([ "$k0" = "$k1" ] && echo yes || echo no) (this kernel has no KASLR seed)"; fi
     t_system    # reset reason, the end of the kernel log of the start before, boot time, crash store
 }
 
@@ -793,6 +872,10 @@ a 'svc power stayon true; input keyevent KEYCODE_WAKEUP'; sleep 2
 [ "$(a id -u)" = 0 ] || { echo "!!! adb is not root (Developer options -> Rooted debugging)"; exit 1; }
 echo "# Tablet test $(date '+%Y-%m-%d %H:%M') - $(a getprop ro.lineage.version) / $(a uname -r)" > "$REPORT"
 echo ">>> report: $REPORT"
+# Before the first unlock after a start (Direct Boot) the owner's storage is encrypted: no
+# /sdcard, and apps that are not direct-boot aware do not run. What needs them is skipped.
+CE=0; a 'dumpsys user' | grep -q 'RUNNING_UNLOCKED' && CE=1
+[ "$CE" = 1 ] || { echo ">>> the tablet has not been unlocked since its start: /sdcard, screen recording, camera, video and apps are skipped"; echo "- NOT UNLOCKED since the start: /sdcard, screen recording, camera, video and apps are skipped" >> "$REPORT"; }
 if [ "$WIFI_WAS_ON" = 0 ]; then
     echo ">>> Wi-Fi is switched off: switching it on for the tests, off again at the end"
     a 'svc wifi enable'; n=0; while [ $n -lt 40 ]; do a 'cmd wifi status' | grep -q 'Wifi is connected' && break; sleep 1; n=$((n+1)); done

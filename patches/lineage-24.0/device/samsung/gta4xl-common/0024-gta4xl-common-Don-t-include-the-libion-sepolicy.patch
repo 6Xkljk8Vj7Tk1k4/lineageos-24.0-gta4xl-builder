@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 6Xkljk8Vj7Tk1k4 <6Xkljk8Vj7Tk1k4@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 13:40:48 +0100
+Subject: [PATCH] gta4xl-common: Don't include the libion sepolicy
+
+device/samsung_slsi/sepolicy carries the policy for the legacy /dev/ion
+allocator itself since 2026-11-28 (LineageOS change 513100, "common:
+Add legacy ion sepolicy": common/vendor/ion.te, /dev/ion in
+file_contexts, /sys/kernel/ion in genfs_contexts). With
+device/lineage/sepolicy/libion included as well, /sys/kernel/ion is
+labelled twice and checkpolicy stops the build:
+
+  device/samsung_slsi/sepolicy/common/vendor/genfs_contexts:73:ERROR
+  'duplicate entry for genfs entry (sysfs, /kernel/ion)'
+
+Drop the include, as exynos9610-common did the same day (change
+515530, "exynos9610: Don't include libion sepolicy"). The libion
+legacy_impl switch of "Use legacy libion implementation" stays: the
+camera HAL blobs (camera.exynos9611.so, libexynoscamera3.so) link
+libion.so.
+
+Not carried over from the libion module: the tracefs labels of the ION
+trace events, and the rules for hal_tv_tuner_default and fwk_bufferhub,
+domains this device does not run (hal_omx_server is mediacodec here,
+which the new policy covers).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ BoardConfigCommon.mk | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/BoardConfigCommon.mk b/BoardConfigCommon.mk
+index 5e0e182..a0e0eab 100644
+--- a/BoardConfigCommon.mk
++++ b/BoardConfigCommon.mk
+@@ -164,7 +164,6 @@ VENDOR_SECURITY_PATCH := 2024-05-01
+ ## SELinux
+ BOARD_SEPOLICY_TEE_FLAVOR := teegris
+ include device/lineage/sepolicy/exynos/sepolicy.mk
+-include device/lineage/sepolicy/libion/sepolicy.mk
+ include device/lineage/sepolicy/libperfmgr/sepolicy.mk
+ include device/samsung_slsi/sepolicy/sepolicy.mk
+ 
+-- 
+2.55.0
+
